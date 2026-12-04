@@ -1,5 +1,10 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
+from .company_verification import CompanyVerificationViewSet
+from .school_portal import SchoolPortalViewSet
+from .school_recommendation import StudentRecommendationViewSet
+from .school_registration import SchoolRegistrationViewSet
+from .team import CompanyTeamViewSet
 from .views import (
     UserViewSet, StudentViewSet, SchoolViewSet, SchoolUserViewSet,
     CompanyViewSet, CompanyUserViewSet, OffreStageViewSet,
@@ -13,8 +18,13 @@ router.register(r'users', UserViewSet)
 router.register(r'students', StudentViewSet)
 router.register(r'schools', SchoolViewSet)
 router.register(r'school-users', SchoolUserViewSet)
+router.register(r'school-portal', SchoolPortalViewSet, basename='school-portal')
+router.register(r'school-recommendations', StudentRecommendationViewSet, basename='school-recommendation')
+router.register(r'school-registrations', SchoolRegistrationViewSet, basename='school-registration')
 router.register(r'companies', CompanyViewSet)
 router.register(r'company-users', CompanyUserViewSet)
+router.register(r'company-team', CompanyTeamViewSet, basename='company-team')
+router.register(r'company-verification', CompanyVerificationViewSet, basename='company-verification')
 router.register(r'offres-stage', OffreStageViewSet)
 router.register(r'candidatures', CandidatureViewSet)
 router.register(r'affectations-stage', AffectationStageViewSet)

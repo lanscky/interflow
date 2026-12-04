@@ -290,7 +290,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 CELERY_BROKER_URL = os.getenv('CELERY_BROKER_URL', 'redis://redis:6379/0')
 #CELERY_RESULT_BACKEND = 'django-db'
 CELERY_RESULT_BACKEND = os.getenv('CELERY_RESULT_BACKEND', 'redis://redis:6379/1')
-CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
+CELERY_BEAT_SCHEDULER = 'project.scheduler:MySQLDatabaseScheduler'
 CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
@@ -305,6 +305,7 @@ EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='')
 EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='')
 
 DEFAULT_FROM_EMAIL = 'noreply@totinda.com'
+REVIEW_ALERT_EMAIL = config('REVIEW_ALERT_EMAIL', default='contact@totinda.com')
 
 PAYPAL_API_URL = config('PAYPAL_API_URL', default='https://api-m.paypal.com')
 PAYPAL_CLIENT_ID = config('PAYPAL_CLIENT_ID', default='')

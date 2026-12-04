@@ -414,7 +414,7 @@ class ApiSecurityTests(APITestCase):
     def test_company_user_can_upload_company_logo(self):
         company = Company.objects.create(name="Logo Corp", secteur="Tech", description="Test")
         company_user = self.create_user("logo-company@example.com", "company")
-        CompanyUser.objects.create(user=company_user, company=company, is_active=True)
+        CompanyUser.objects.create(user=company_user, company=company, role=CompanyUser.Role.ADMIN, is_active=True)
         self.client.force_authenticate(company_user)
         logo = SimpleUploadedFile(
             "logo.png",
@@ -1150,7 +1150,7 @@ class PaymentConfirmationTests(APITestCase):
             is_active=True,
         )
         self.company = Company.objects.create(name="Billing", secteur="Tech", description="Test")
-        CompanyUser.objects.create(user=self.user, company=self.company, is_active=True)
+        CompanyUser.objects.create(user=self.user, company=self.company, role=CompanyUser.Role.ADMIN, is_active=True)
         self.plan = SubscriptionPlan.objects.create(name="Pro", price="9.90", max_offres=3, duration_days=30)
         self.client.force_authenticate(self.user)
 

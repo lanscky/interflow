@@ -1,4 +1,11 @@
 from rest_framework import permissions
+from rest_framework.exceptions import PermissionDenied
+from django.db.models import Exists, OuterRef
+from .models import AffectationStage, Company, CompanyUser, SchoolUser, Student, StudentSchoolAffiliation
+
+
+RECRUITMENT_ROLES = {CompanyUser.Role.ADMIN, CompanyUser.Role.HR}
+STAGE_ROLES = RECRUITMENT_ROLES | {CompanyUser.Role.SUPERVISOR}
 
 
 class IsStaffPermission(permissions.DjangoModelPermissions):
@@ -19,12 +26,78 @@ class IsStaffPermission(permissions.DjangoModelPermissions):
     }
 
 
-def company_for_user(user):
-    """Retourne l'entreprise active de l'utilisateur sans lever d'exception."""
-    if not getattr(user, "is_authenticated", False):
+class IsCompanyAdmin(permissions.BasePermission):
+    message = "Seul un administrateur de l’entreprise peut effectuer cette action."
+
+    def has_permission(self, request, view):
+        return company_for_user(request.user, {CompanyUser.Role.ADMIN}) is not None
+
+
+def company_membership_for_user(user):
+    if not getattr(user, "is_authenticated", False) or not user.is_active or user.role != "company":
         return None
-    relation = user.company_user.filter(is_active=True).select_related("company").first()
-    return relation.company if relation else None
+    memberships = list(user.company_user.filter(is_active=True).select_related("company").order_by("pk")[:2])
+    return memberships[0] if len(memberships) == 1 else None
+
+
+def company_for_user(user, roles=None):
+    membership = company_membership_for_user(user)
+    if not membership or (roles is not None and membership.role not in roles):
+        return None
+    return membership.company
+
+
+def scope_company_stages(queryset, user, stage_path=""):
+    membership = company_membership_for_user(user)
+    if not membership or membership.role not in STAGE_ROLES:
+        return queryset.none()
+    queryset = queryset.filter(**{f"{stage_path}offre_stage__company_id": membership.company_id})
+    if membership.role == CompanyUser.Role.SUPERVISOR:
+        queryset = queryset.filter(**{f"{stage_path}supervisor_member_id": membership.pk})
+    return queryset
+
+
+def has_company_stage_access(user, stage):
+    return stage is not None and scope_company_stages(
+        AffectationStage.objects.filter(pk=stage.pk), user,
+    ).exists()
+
+
+def declared_school_students(user):
+    """Étudiants ayant déclaré l’école du compte, y compris ceux qu’elle a refusés."""
+    if not getattr(user, "is_authenticated", False) or not user.is_active or user.role != "school":
+        return Student.objects.none()
+    schools = SchoolUser.objects.filter(user=user, is_active=True).values("school")
+    return Student.objects.filter(school__in=schools, user__is_active=True)
+
+
+def scope_school_students(user):
+    """Étudiants dont l’école peut consulter le dossier."""
+    return declared_school_students(user).exclude(Exists(StudentSchoolAffiliation.objects.filter(
+        student=OuterRef("pk"), school=OuterRef("school"), status=StudentSchoolAffiliation.Status.REJECTED,
+    )))
+
+
+def company_usable_admins(company):
+    other_active_membership = CompanyUser.objects.filter(
+        user_id=OuterRef('user_id'), is_active=True,
+    ).exclude(pk=OuterRef('pk'))
+    return company.companyuser_set.filter(
+        ~Exists(other_active_membership),
+        is_active=True, user__is_active=True, user__role='company', role=CompanyUser.Role.ADMIN,
+    )
+
+
+def protect_last_company_admin(user):
+    """À appeler dans une transaction qui supprime le compte."""
+    company_ids = user.company_user.values_list("company_id", flat=True)
+    companies = Company.objects.select_for_update().filter(pk__in=company_ids).order_by("pk")
+    for company in companies:
+        if (
+            company_usable_admins(company).filter(user=user).exists()
+            and not company_usable_admins(company).exclude(user=user).exists()
+        ):
+            raise PermissionDenied("Désignez un autre administrateur avant de supprimer ce compte.")
 
 
 class IsRelatedObjectOwnerOrStaff(permissions.BasePermission):

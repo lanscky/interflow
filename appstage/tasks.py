@@ -2,7 +2,16 @@ from __future__ import absolute_import, unicode_literals
 from celery import shared_task
 from django.utils import timezone
 from appstage.models import AffectationStage, CompanySubscription, Notification, PushDevice, StageWeeklyReport
-from appstage.notifications import notify_user
+from appstage.notifications import notify_user, visible_notifications
+from .team import send_company_invitation_email  # noqa: F401
+from .company_verification import (  # noqa: F401
+    send_company_verification_alert, send_company_verification_decision,
+)
+from .school_recommendation import send_school_recommendation_email  # noqa: F401
+from .school_registration import (  # noqa: F401
+    send_school_registration_alert, send_school_registration_approval,
+    send_school_registration_receipt, send_school_registration_rejection,
+)
 from datetime import timedelta
 from django.core.mail import send_mail
 from django.conf import settings
@@ -74,8 +83,12 @@ def create_weekly_stage_reminders():
 @shared_task(autoretry_for=(requests.RequestException,), retry_backoff=True, max_retries=3)
 def send_push_notification(notification_id):
     try:
-        notification = Notification.objects.get(pk=notification_id)
+        notification = Notification.objects.select_related('recipient').get(pk=notification_id)
     except Notification.DoesNotExist:
+        return 0
+    if notification.recipient.role == 'company' and not visible_notifications(notification.recipient).filter(
+        pk=notification_id,
+    ).exists():
         return 0
 
     devices = list(PushDevice.objects.filter(

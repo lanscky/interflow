@@ -2,12 +2,13 @@
 from urllib import request
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
-from .models import Partner
+from .models import Partner, SchoolRecommendation
 from .models import (
     Student, School, SchoolUser, Company, CompanyUser,
     OffreStage, Candidature, AffectationStage, StageWeeklyReport, Notification, PushDevice, Evaluation, Formation, Competence, CompanySubscription, SubscriptionPlan, Payment, Config
 )
 from .profiles import student_profile_completion
+from .permissions import company_membership_for_user, scope_company_stages
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 # Mail de verification
 from .tasks import send_activation_email
@@ -100,8 +101,8 @@ def serialize_user_for_session(user, request=None):
             user_data["school_user"] = None
 
     elif user.role == 'company':
-        try:
-            company_user = CompanyUser.objects.select_related('company').get(user=user)
+        company_user = company_membership_for_user(user)
+        if company_user:
             company = company_user.company
             user_data["company_user"] = {
                 "id_company_user": company_user.id,
@@ -112,9 +113,14 @@ def serialize_user_for_session(user, request=None):
                     "name": company.name,
                     "secteur": company.secteur,
                     "description": company.description,
+                    "logo": (
+                        request.build_absolute_uri(company.logo.url)
+                        if company.logo and request
+                        else (company.logo.url if company.logo else None)
+                    ),
                 },
             }
-        except CompanyUser.DoesNotExist:
+        else:
             user_data["company_user"] = None
 
     return user_data
@@ -202,7 +208,8 @@ class CompanySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Company
-        fields = '__all__'
+        fields = ['id', 'name', 'secteur', 'description', 'logo', 'is_verified']
+        read_only_fields = ['is_verified']
 
 class CompanyUserSerializer(serializers.ModelSerializer):
     user = UserSerializer()
@@ -211,18 +218,23 @@ class CompanyUserSerializer(serializers.ModelSerializer):
     class Meta:
         model = CompanyUser
         fields = ['user', 'company', 'role']
+        read_only_fields = ['role']
     
     @transaction.atomic
     def create(self, validated_data):
         user_data = validated_data.pop('user')
         company_data = validated_data.pop('company')
-        company, _ = Company.objects.get_or_create(name=company_data['name'], defaults={"secteur": company_data['secteur'], "description": company_data['description']})
+        if Company.objects.filter(name__iexact=company_data['name']).exists():
+            raise serializers.ValidationError({
+                'company': {'name': "Cette entreprise existe déjà. Demandez une invitation à son administrateur."},
+            })
+        company = Company.objects.create(**company_data, team_verified=True)
         user_data['role'] = 'company'
         user_data['is_active'] = False  # L'utilisateur n'est pas actif par défaut
         user_data.pop('is_staff', None)
         user_data.pop('is_superuser', None)
         user = User.objects.create_user(**user_data)
-        company_user = CompanyUser.objects.create(user=user, company=company, **validated_data)
+        company_user = CompanyUser.objects.create(user=user, company=company, role=CompanyUser.Role.ADMIN)
 
         token = generate_activation_token(user)
         activation_link = f"https://totinda.com/activate?token={token}"
@@ -274,10 +286,17 @@ class StudentSerializer(serializers.ModelSerializer):
     #user = serializers.PrimaryKeyRelatedField(queryset=User.objects.all()) si je souhaite juste recuperer l'id de l'utilisateur
     user = UserSerializer()
     profile_completion = serializers.SerializerMethodField()
+    school_verified = serializers.SerializerMethodField()
 
     class Meta:
         model = Student
-        fields = ['id', 'user', 'school', 'custom_school_name', 'filiere', 'niveau', 'cv', 'profile_completion']
+        fields = [
+            'id', 'user', 'school', 'custom_school_name', 'filiere', 'niveau', 'cv', 'profile_completion',
+            'school_verified',
+        ]
+
+    def get_school_verified(self, obj):
+        return obj.school_affiliations.filter(school_id=obj.school_id, status='verified').exists()
 
     def validate(self, attrs):
         school = attrs.get('school', getattr(self.instance, 'school', None))
@@ -294,6 +313,13 @@ class StudentSerializer(serializers.ModelSerializer):
                 'school': "Sélectionnez un établissement ou saisissez son nom manuellement.",
             })
         return attrs
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        if request and getattr(request.user, 'role', None) == 'school' and not request.user.is_staff:
+            data.pop('cv', None)
+        return data
 
     def get_profile_completion(self, obj):
         return student_profile_completion(obj.user, obj)
@@ -345,6 +371,20 @@ class CandidatureSerializer(serializers.ModelSerializer):
     affectation_id = serializers.IntegerField(
         source='affectation.id', read_only=True, allow_null=True
     )
+
+    school_recommendation = serializers.SerializerMethodField()
+
+    def get_school_recommendation(self, obj):
+        item = SchoolRecommendation.objects.filter(
+            student_id=obj.student_id, offer_id=obj.offre_stage_id, declined_at__isnull=True,
+        ).select_related('school').first()
+        if item is None:
+            return None
+        return {
+            'school': item.school.name,
+            'message': item.message,
+            'before_application': item.created_at <= obj.created_at,
+        }
 
     def validate_letter_of_support(self, value):
         if value.size > 5 * 1024 * 1024:
@@ -434,6 +474,22 @@ class AffectationStageSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({
                 'end_date': "La date de fin doit être postérieure ou égale à la date de début."
             })
+        if self.instance and 'supervisor_member' in attrs:
+            member = attrs['supervisor_member']
+            if member:
+                if (member.company_id != self.instance.offre_stage.company_id
+                        or member.role != CompanyUser.Role.SUPERVISOR
+                        or not member.is_active or not member.user.is_active or member.user.role != 'company'):
+                    raise serializers.ValidationError({
+                        'supervisor_member': "Sélectionnez un superviseur actif de cette entreprise.",
+                    })
+                attrs['supervisor_name'] = (
+                    member.user.get_full_name() or member.user.username
+                )
+                attrs['supervisor_email'] = member.user.email
+            elif self.instance.supervisor_member_id:
+                attrs['supervisor_name'] = None
+                attrs['supervisor_email'] = None
         return attrs
 
     def validate_convention_pdf(self, value):
@@ -538,6 +594,15 @@ class PushDeviceSerializer(serializers.ModelSerializer):
 
 class EvaluationSerializer(serializers.ModelSerializer):
     score = serializers.IntegerField(min_value=1, max_value=10)
+
+    def get_fields(self):
+        fields = super().get_fields()
+        request = self.context.get('request')
+        if request and not request.user.is_staff:
+            fields['candidature'].queryset = scope_company_stages(
+                Candidature.objects.all(), request.user, 'affectation__',
+            )
+        return fields
 
     def validate_comments(self, value):
         value = value.strip()

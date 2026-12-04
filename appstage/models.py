@@ -132,24 +132,183 @@ class SchoolUser(models.Model):
         return f"{self.user.username} - {self.school.name} ({self.role})"
 
 
+class StudentSchoolAffiliation(models.Model):
+    """Décision de l’école sur un rattachement déclaré. Sans décision, il est en attente.
+
+    Elle renforce le profil et ne conditionne jamais le parcours de l’étudiant.
+    """
+    class Status(models.TextChoices):
+        VERIFIED = 'verified', 'Confirmé'
+        REJECTED = 'rejected', 'Refusé'
+
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='school_affiliations')
+    school = models.ForeignKey(School, on_delete=models.CASCADE, related_name='student_affiliations')
+    status = models.CharField(max_length=10, choices=Status.choices)
+    decided_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='school_affiliation_decisions',
+    )
+    decided_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['student', 'school'], name='unique_student_school_affiliation'),
+        ]
+
+    def __str__(self):
+        return f"{self.student} - {self.school} ({self.status})"
+
+
+class SchoolRegistration(models.Model):
+    """Demande d’accès d’un établissement ; aucun compte n’existe avant sa validation."""
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'En attente'
+        APPROVED = 'approved', 'Validée'
+        REJECTED = 'rejected', 'Refusée'
+
+    class LegalDocument(models.TextChoices):
+        RCCM = 'rccm', 'RCCM'
+        DECREE = 'decree', 'Arrêté de création ou d’agrément'
+
+    school = models.ForeignKey(
+        School, on_delete=models.SET_NULL, null=True, blank=True, related_name='registrations',
+        verbose_name='établissement du catalogue',
+    )
+    school_name = models.CharField('nom saisi', max_length=200, blank=True, default='')
+    first_name = models.CharField('prénom', max_length=75)
+    last_name = models.CharField('nom', max_length=74)
+    job_title = models.CharField('fonction', max_length=150)
+    email = models.EmailField()
+    telephone = models.CharField('téléphone', max_length=15)
+    legal_document_type = models.CharField('document officiel', max_length=10, choices=LegalDocument.choices)
+    legal_document_number = models.CharField('numéro du document', max_length=100)
+    nif = models.CharField('NIF', max_length=50)
+    status = models.CharField('statut', max_length=10, choices=Status.choices, default=Status.PENDING)
+    rejection_reason = models.TextField('motif du refus', blank=True, default='')
+    reviewed_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='reviewed_school_registrations',
+        verbose_name='décision prise par',
+    )
+    reviewed_at = models.DateTimeField('décision le', null=True, blank=True)
+    token_hash = models.CharField(max_length=64, unique=True, null=True, blank=True)
+    token_expires_at = models.DateTimeField('lien valable jusqu’au', null=True, blank=True)
+    activated_at = models.DateTimeField('compte activé le', null=True, blank=True)
+    created_at = models.DateTimeField('reçue le', auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-pk')
+        verbose_name = 'demande d’inscription école'
+        verbose_name_plural = 'demandes d’inscription école'
+
+    @property
+    def display_name(self):
+        return self.school.name if self.school else self.school_name
+
+    def __str__(self):
+        return self.display_name
+
+
+class SchoolRegistrationDocument(models.Model):
+    """Pièce conservée en base : le stockage média est servi par des URL non signées."""
+    KIND_CHOICES = [('legal', 'Document officiel'), ('nif', 'NIF')]
+
+    registration = models.ForeignKey(SchoolRegistration, on_delete=models.CASCADE, related_name='documents')
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    content_type = models.CharField(max_length=50)
+    content = models.BinaryField()
+
+
 # 4. Entreprise
 class Company(models.Model):
     name = models.CharField(max_length=150)
     secteur = models.CharField(max_length=100)
     description = models.TextField()
     logo = models.ImageField(upload_to='company_logos/', null=True, blank=True)
+    team_verified = models.BooleanField(default=False)
+
+    @property
+    def is_verified(self):
+        """Documents contrôlés sous le nom actuel : un changement de nom retire le badge."""
+        return self.verifications.filter(
+            status=CompanyVerification.Status.APPROVED, company_name=self.name,
+        ).exists()
+
+    def __str__(self):
+        return self.name
+
+
+class CompanyVerification(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'En attente'
+        APPROVED = 'approved', 'Vérifiée'
+        REJECTED = 'rejected', 'Refusée ou retirée'
+
+    company = models.ForeignKey(
+        Company, on_delete=models.CASCADE, related_name='verifications', verbose_name='entreprise',
+    )
+    company_name = models.CharField('nom à contrôler', max_length=150)
+    rccm = models.CharField('RCCM', max_length=100)
+    nif = models.CharField('NIF', max_length=50)
+    status = models.CharField('statut', max_length=10, choices=Status.choices, default=Status.PENDING)
+    rejection_reason = models.TextField('motif du refus ou du retrait', blank=True, default='')
+    submitted_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='company_verifications_submitted',
+        verbose_name='envoyée par',
+    )
+    reviewed_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='company_verifications_reviewed',
+        verbose_name='décision prise par',
+    )
+    reviewed_at = models.DateTimeField('décision le', null=True, blank=True)
+    created_at = models.DateTimeField('reçue le', auto_now_add=True)
+
+    class Meta:
+        ordering = ('-created_at', '-pk')
+        verbose_name = 'vérification d’entreprise'
+        verbose_name_plural = 'vérifications d’entreprise'
+
+    def __str__(self):
+        return self.company_name
+
+
+class CompanyVerificationDocument(models.Model):
+    KIND_CHOICES = [('rccm', 'RCCM'), ('nif', 'NIF')]
+
+    verification = models.ForeignKey(CompanyVerification, on_delete=models.CASCADE, related_name='documents')
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    content_type = models.CharField(max_length=50)
+    content = models.BinaryField()
 
 class CompanyUser(models.Model):
+    class Role(models.TextChoices):
+        ADMIN = 'admin', 'Administrateur'
+        HR = 'hr', 'Gestionnaire RH'
+        SUPERVISOR = 'supervisor', 'Superviseur'
+        VIEWER = 'viewer', 'Consultation'
+
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='company_user')  # rôle "company"
     company = models.ForeignKey(Company, on_delete=models.CASCADE)
     role = models.CharField(
         max_length=50,
-        choices=[('admin', 'Admin'), ('hr', 'RH'), ('viewer', 'Consultation')],
-        default='hr'
+        choices=Role.choices,
+        default=Role.HR
     )
     is_active = models.BooleanField(default=True)
     def __str__(self):
         return f"{self.user.username} - {self.company.name} ({self.role})"
+
+
+class CompanyInvitation(models.Model):
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='team_invitations')
+    email = models.EmailField()
+    role = models.CharField(max_length=50, choices=CompanyUser.Role.choices)
+    token_hash = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['company', 'email'], name='team_inv_company_email_idx')]
 
 
 # 5. Offre de stage
@@ -201,6 +360,26 @@ class Candidature(models.Model):
         return f"{self.student.user.username} - {self.offre_stage.title} ({self.status})"
 
 
+class SchoolRecommendation(models.Model):
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='school_recommendations')
+    school = models.ForeignKey(School, on_delete=models.CASCADE, related_name='recommendations')
+    offer = models.ForeignKey(OffreStage, on_delete=models.CASCADE, related_name='school_recommendations')
+    message = models.TextField()
+    recommended_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='school_recommendations_made',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    declined_at = models.DateTimeField('retirée par l’étudiant le', null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['student', 'offer'], name='unique_school_recommendation'),
+        ]
+
+    def __str__(self):
+        return f"{self.student} - {self.offer}"
+
+
 # 7. Stage validé
 class AffectationStage(models.Model):
     STATUS_CHOICES = [
@@ -227,6 +406,9 @@ class AffectationStage(models.Model):
     convention_pdf = models.FileField(upload_to='conventions/', null=True, blank=True)
     supervisor_name = models.CharField(max_length=150, null=True, blank=True)
     supervisor_email = models.EmailField(null=True, blank=True)
+    supervisor_member = models.ForeignKey(
+        CompanyUser, on_delete=models.SET_NULL, null=True, blank=True, related_name='supervised_stages',
+    )
     def __str__(self):
         return f"{self.student.user.username} - {self.offre_stage.title} (Affecté le {self.assigned_on})"
 

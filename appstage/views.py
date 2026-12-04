@@ -25,7 +25,10 @@ from .serializers import CustomTokenObtainPairSerializer
 from rest_framework.response import Response                                                      
 from rest_framework.decorators import action   
 from rest_framework.views import APIView
-from .permissions import IsStaffPermission, IsRelatedObjectOwnerOrStaff, company_for_user
+from .permissions import (
+    IsStaffPermission, IsRelatedObjectOwnerOrStaff, IsCompanyAdmin, RECRUITMENT_ROLES, STAGE_ROLES,
+    company_for_user, has_company_stage_access, protect_last_company_admin, scope_company_stages, scope_school_students,
+)
                                                
 from rest_framework.exceptions import PermissionDenied, ValidationError, APIException
 from django.utils import timezone
@@ -37,10 +40,10 @@ from .utils import decode_activation_token
 from .utils import generate_activation_token
 from .tasks import send_activation_email
 from django.contrib.auth.password_validation import validate_password
-from django.db.models import Count, F, Max
+from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q
 from django.core.exceptions import ObjectDoesNotExist
 from .documents import build_stage_certificate, certificate_data_hash
-from .notifications import notify_company, notify_user
+from .notifications import notify_company, notify_user, visible_notifications
 from django.db import transaction
 from decimal import Decimal, InvalidOperation
 import base64
@@ -53,6 +56,7 @@ from .profiles import student_profile_completion
 
 
 logger = logging.getLogger(__name__)
+COMPANY_ADMIN_ROLES = {CompanyUser.Role.ADMIN}
 
 
 class CustomTokenObtainPairView(TokenObtainPairView):
@@ -239,6 +243,11 @@ class UserViewSet(viewsets.ModelViewSet):
 
             transaction.on_commit(delete_previous_picture)
 
+    def perform_destroy(self, instance):
+        with transaction.atomic():
+            protect_last_company_admin(instance)
+            super().perform_destroy(instance)
+
     @action(detail=False, methods=['get'], url_path='me')
     def me(self, request):
         return Response(serialize_user_for_session(request.user, request))
@@ -309,6 +318,7 @@ class UserViewSet(viewsets.ModelViewSet):
 
         files = self._account_files(request.user)
         with transaction.atomic():
+            protect_last_company_admin(request.user)
             request.user.delete()
 
             def delete_personal_files():
@@ -408,13 +418,13 @@ class StudentViewSet(viewsets.ModelViewSet):
             return Student.objects.all()
         if user.role == 'student':
             return Student.objects.filter(user=user)
-        company = company_for_user(user)
+        company = company_for_user(user, RECRUITMENT_ROLES)
         if company:
             return Student.objects.filter(
                 candidature__offre_stage__company=company
             ).distinct()
         if user.role == 'school':
-            return Student.objects.filter(school__schooluser__user=user).distinct()
+            return scope_school_students(user)
         return Student.objects.none()
 
     def perform_update(self, serializer):
@@ -467,7 +477,15 @@ class CompanyViewSet(viewsets.ModelViewSet):
             return [IsAuthenticated()]
         return super().get_permissions()
 
+    def perform_create(self, serializer):
+        if not self.request.user.is_staff:
+            raise PermissionDenied("Utilisez l’inscription entreprise.")
+        serializer.save()
+
     def perform_update(self, serializer):
+        user = self.request.user
+        if not user.is_staff and company_for_user(user, COMPANY_ADMIN_ROLES) != serializer.instance:
+            raise PermissionDenied("Seul un administrateur peut modifier les paramètres de l’entreprise.")
         previous_logo = serializer.instance.logo
         company = serializer.save()
         if previous_logo and previous_logo.name != getattr(company.logo, 'name', None):
@@ -476,6 +494,8 @@ class CompanyViewSet(viewsets.ModelViewSet):
             transaction.on_commit(lambda: storage.delete(name))
 
     def perform_destroy(self, instance):
+        if not self.request.user.is_staff:
+            raise PermissionDenied("La suppression de l’entreprise nécessite l’intervention de Totinda.")
         logo = instance.logo
         storage = logo.storage if logo else None
         name = logo.name if logo else None
@@ -487,6 +507,7 @@ class CompanyUserViewSet(viewsets.ModelViewSet):
     queryset = CompanyUser.objects.all()
     serializer_class = CompanyUserSerializer
     permission_classes = [IsAuthenticated, IsRelatedObjectOwnerOrStaff]
+    http_method_names = ['get', 'post', 'head', 'options']
 
     def get_permissions(self):
         if self.action == 'create':
@@ -509,18 +530,28 @@ class OffreStageViewSet(viewsets.ModelViewSet):
         return super().get_permissions()
 
     def get_queryset(self):
-        return OffreStage.objects.annotate(
-            nombre_candidats=Count('candidature')
-        )
+        queryset = OffreStage.objects.annotate(nombre_candidats=Count('candidature'))
+        user = self.request.user
+        if user.is_staff:
+            return queryset
+        if user.role == 'company':
+            company = company_for_user(user, RECRUITMENT_ROLES | {CompanyUser.Role.VIEWER})
+            if company:
+                return queryset.filter(Q(company=company) | Q(is_active=True))
+            return queryset.none()
+        if user.role == 'student':
+            applied = Candidature.objects.filter(offre_stage_id=OuterRef('pk'), student__user=user)
+            return queryset.filter(Q(is_active=True) | Q(Exists(applied)))
+        return queryset.filter(is_active=True)
 
     def perform_update(self, serializer):
-        company = company_for_user(self.request.user)
+        company = company_for_user(self.request.user, RECRUITMENT_ROLES)
         if not self.request.user.is_staff and serializer.instance.company != company:
             raise PermissionDenied("Cette offre appartient à une autre entreprise.")
         serializer.save(company=serializer.instance.company)
 
     def perform_destroy(self, instance):
-        company = company_for_user(self.request.user)
+        company = company_for_user(self.request.user, RECRUITMENT_ROLES)
         if not self.request.user.is_staff and instance.company != company:
             raise PermissionDenied("Cette offre appartient à une autre entreprise.")
         instance.delete()
@@ -548,12 +579,12 @@ class OffreStageViewSet(viewsets.ModelViewSet):
     
     @action(detail=False, methods=['get'], url_path='by-company/(?P<company_id>[^/.]+)')
     def by_company(self, request, company_id=None):
-        offres = self.queryset.filter(company_id=company_id)
+        offres = self.get_queryset().filter(company_id=company_id)
         serializer = self.get_serializer(offres, many=True)
         return Response(serializer.data)
     
     def perform_create(self, serializer):
-        company = company_for_user(self.request.user)
+        company = company_for_user(self.request.user, RECRUITMENT_ROLES)
         if company is None:
             raise PermissionDenied("Utilisateur non lié à une entreprise.")
 
@@ -589,7 +620,7 @@ class CandidatureViewSet(viewsets.ModelViewSet):
             return queryset
         if user.role == 'student':
             return queryset.filter(student__user=user)
-        company = company_for_user(user)
+        company = company_for_user(user, RECRUITMENT_ROLES)
         if company:
             return queryset.filter(offre_stage__company=company)
         return queryset.none()
@@ -762,7 +793,7 @@ class CandidatureViewSet(viewsets.ModelViewSet):
 class AffectationStageViewSet(viewsets.ModelViewSet):
     queryset = AffectationStage.objects.select_related(
         'candidature', 'student__user', 'offre_stage__company'
-    ).prefetch_related('weekly_reports').order_by('-assigned_on')
+    ).order_by('-assigned_on')
     serializer_class = AffectationStageSerializer
     permission_classes = [IsAuthenticated, IsRelatedObjectOwnerOrStaff]
 
@@ -770,13 +801,12 @@ class AffectationStageViewSet(viewsets.ModelViewSet):
         user = self.request.user
         queryset = self.queryset
         if user.is_staff:
-            return queryset
+            return queryset.prefetch_related('weekly_reports')
         if user.role == 'student':
-            return queryset.filter(student__user=user)
-        company = company_for_user(user)
-        if company:
-            return queryset.filter(offre_stage__company=company)
-        return queryset.none()
+            return queryset.filter(student__user=user).prefetch_related('weekly_reports')
+        return scope_company_stages(queryset, user).prefetch_related(
+            Prefetch('weekly_reports', queryset=StageWeeklyReport.objects.exclude(status='draft')),
+        )
 
     def create(self, request, *args, **kwargs):
         raise PermissionDenied(
@@ -785,16 +815,16 @@ class AffectationStageViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         user = self.request.user
-        if user.role == 'student' and not user.is_staff:
-            raise PermissionDenied("Un étudiant ne peut pas modifier son parcours de stage.")
+        if not user.is_staff and not company_for_user(user, RECRUITMENT_ROLES):
+            raise PermissionDenied("Seuls les administrateurs et gestionnaires RH peuvent modifier le parcours.")
 
         allowed_company_fields = {
             'start_date', 'end_date', 'status', 'objectives',
-            'convention_pdf', 'supervisor_name', 'supervisor_email',
+            'convention_pdf', 'supervisor_name', 'supervisor_email', 'supervisor_member',
         }
         if not user.is_staff and set(serializer.validated_data) - allowed_company_fields:
             raise PermissionDenied("Ces informations ne peuvent pas être modifiées par l'entreprise.")
-        certified_fields = {'start_date', 'end_date', 'status', 'supervisor_name'}
+        certified_fields = {'start_date', 'end_date', 'status', 'supervisor_name', 'supervisor_member'}
         if (
             set(serializer.validated_data) & certified_fields
             and serializer.instance.certificates.filter(revoked_at__isnull=True).exists()
@@ -812,6 +842,10 @@ class AffectationStageViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], url_path='attestation')
     def attestation(self, request, pk=None):
         affectation = self.get_object()
+        if request.user.role == 'company' and not (
+            request.user.is_staff or company_for_user(request.user, RECRUITMENT_ROLES)
+        ):
+            raise PermissionDenied("Seuls les administrateurs et gestionnaires RH peuvent émettre une attestation.")
         if affectation.status != 'completed':
             raise ValidationError("Le stage doit être terminé avant la génération de l'attestation.")
         if not affectation.start_date or not affectation.end_date:
@@ -935,10 +969,8 @@ class StageCertificateViewSet(viewsets.ViewSet):
         first = certificates.first()
         if first:
             affectation = first.affectation
-            company = company_for_user(request.user)
             is_student = affectation.student.user_id == request.user.id
-            is_company = company and affectation.offre_stage.company_id == company.id
-            if not request.user.is_staff and not is_student and not is_company:
+            if not request.user.is_staff and not is_student and not has_company_stage_access(request.user, affectation):
                 raise PermissionDenied("Ce parcours ne vous appartient pas.")
         return Response([{
             'reference': item.reference,
@@ -958,7 +990,7 @@ class StageCertificateViewSet(viewsets.ViewSet):
         ).filter(reference=pk).first()
         if not certificate:
             raise ValidationError("Attestation introuvable.")
-        company = company_for_user(request.user)
+        company = company_for_user(request.user, RECRUITMENT_ROLES)
         if not request.user.is_staff and (
             not company or certificate.affectation.offre_stage.company_id != company.id
         ):
@@ -999,10 +1031,7 @@ class StageWeeklyReportViewSet(viewsets.ModelViewSet):
             return queryset
         if user.role == 'student':
             return queryset.filter(affectation__student__user=user)
-        company = company_for_user(user)
-        if company:
-            return queryset.filter(affectation__offre_stage__company=company).exclude(status='draft')
-        return queryset.none()
+        return scope_company_stages(queryset, user, 'affectation__').exclude(status='draft')
 
     def perform_create(self, serializer):
         user = self.request.user
@@ -1025,13 +1054,18 @@ class StageWeeklyReportViewSet(viewsets.ModelViewSet):
         if report_status == 'submitted':
             student_name = report.affectation.student.user.username
             notify_company(
-                report.affectation.offre_stage.company,
+                report.affectation,
                 'report_submitted',
                 'Nouveau rapport hebdomadaire',
                 f"{student_name} a soumis son rapport pour la semaine du {report.week_start}.",
                 {'stage_id': report.affectation_id, 'report_id': report.id},
                 f"report-submitted:{report.id}",
             )
+
+    def create(self, request, *args, **kwargs):
+        if not request.user.is_staff and request.user.role != 'student':
+            raise PermissionDenied("Seul l'étudiant peut créer un rapport hebdomadaire.")
+        return super().create(request, *args, **kwargs)
 
     def perform_update(self, serializer):
         user = self.request.user
@@ -1062,7 +1096,7 @@ class StageWeeklyReportViewSet(viewsets.ModelViewSet):
             )
             if previous_status != 'submitted' and report_status == 'submitted':
                 notify_company(
-                    updated_report.affectation.offre_stage.company,
+                    updated_report.affectation,
                     'report_submitted',
                     'Nouveau rapport hebdomadaire',
                     f"{updated_report.affectation.student.user.username} a soumis son rapport pour la semaine du {updated_report.week_start}.",
@@ -1071,8 +1105,8 @@ class StageWeeklyReportViewSet(viewsets.ModelViewSet):
                 )
             return
 
-        if not company or report.affectation.offre_stage.company_id != company.id:
-            raise PermissionDenied("Ce rapport ne concerne pas votre entreprise.")
+        if not (user.is_staff and company) and not has_company_stage_access(user, report.affectation):
+            raise PermissionDenied("Vous n’êtes pas autorisé à valider ce rapport.")
         if fields - {'company_comment', 'status'}:
             raise PermissionDenied("L'entreprise ne peut modifier que son commentaire et la validation.")
         report_status = serializer.validated_data.get('status', report.status)
@@ -1111,21 +1145,21 @@ class EvaluationViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsRelatedObjectOwnerOrStaff]
 
     def get_queryset(self):
-        if self.request.user.is_staff:
+        user = self.request.user
+        if user.is_staff:
             return Evaluation.objects.all()
-        company = company_for_user(self.request.user)
-        if company:
-            return Evaluation.objects.filter(candidature__offre_stage__company=company)
-        return Evaluation.objects.filter(candidature__student__user=self.request.user)
+        if user.role == 'student':
+            return Evaluation.objects.filter(candidature__student__user=user)
+        return scope_company_stages(self.queryset, user, 'candidature__affectation__')
 
     def _ensure_company_owns_candidature(self, candidature):
         if self.request.user.is_staff:
             return
-        if company_for_user(self.request.user) != candidature.offre_stage.company:
-            raise PermissionDenied("Seule l'entreprise concernée peut gérer cette évaluation.")
+        if not has_company_stage_access(self.request.user, getattr(candidature, 'affectation', None)):
+            raise PermissionDenied("Vous n’êtes pas autorisé à évaluer ce stage.")
 
     def create(self, request, *args, **kwargs):
-        if not request.user.is_staff and not company_for_user(request.user):
+        if not request.user.is_staff and not company_for_user(request.user, STAGE_ROLES):
             raise PermissionDenied("Seule une entreprise peut créer une évaluation finale.")
         return super().create(request, *args, **kwargs)
 
@@ -1159,7 +1193,11 @@ class EvaluationViewSet(viewsets.ModelViewSet):
         )
 
     def perform_destroy(self, instance):
+        if not self.request.user.is_staff and not company_for_user(self.request.user, RECRUITMENT_ROLES):
+            raise PermissionDenied("Seuls les administrateurs et gestionnaires RH peuvent supprimer une évaluation.")
         self._ensure_company_owns_candidature(instance.candidature)
+        if instance.candidature.affectation.certificates.filter(revoked_at__isnull=True).exists():
+            raise ValidationError("Révoquez l’attestation avant de supprimer l’évaluation.")
         instance.delete()
     @action(detail=False, methods=['get'], url_path='by-candidature/(?P<candidature_id>[^/.]+)')
     def by_candidature(self, request, candidature_id=None):
@@ -1173,7 +1211,7 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Notification.objects.filter(recipient=self.request.user)
+        return visible_notifications(self.request.user)
 
     @action(detail=False, methods=['get'], url_path='unread-count')
     def unread_count(self, request):
@@ -1217,7 +1255,7 @@ class FormationViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         if self.request.user.is_staff:
             return Formation.objects.all()
-        company = company_for_user(self.request.user)
+        company = company_for_user(self.request.user, RECRUITMENT_ROLES)
         if company:
             return Formation.objects.filter(
                 student__candidature__offre_stage__company=company
@@ -1253,7 +1291,7 @@ class CompetenceViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         if self.request.user.is_staff:
             return Competence.objects.all()
-        company = company_for_user(self.request.user)
+        company = company_for_user(self.request.user, RECRUITMENT_ROLES)
         if company:
             return Competence.objects.filter(
                 student__candidature__offre_stage__company=company
@@ -1300,25 +1338,17 @@ class CompanySubscriptionViewSet(viewsets.ModelViewSet):
     serializer_class = CompanySubscriptionSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
-        user = self.request.user
-        company_user = CompanyUser.objects.filter(user=self.request.user, is_active=True).first()
+    def get_permissions(self):
+        if self.request.method in SAFE_METHODS:
+            return super().get_permissions()
+        return [IsAuthenticated(), IsCompanyAdmin()]
 
-        if user.role != 'company' or not company_user:
-            return CompanySubscription.objects.none()
-        return CompanySubscription.objects.filter(company=company_user.company)
+    def get_queryset(self):
+        company = company_for_user(self.request.user, RECRUITMENT_ROLES)
+        return CompanySubscription.objects.filter(company=company) if company else CompanySubscription.objects.none()
 
     def perform_create(self, serializer):
-        user = self.request.user
-        company_user = CompanyUser.objects.filter(user=self.request.user, is_active=True).first()
-        if user.role != 'company':
-            raise APIException(detail={"error": "Seules les entreprises peuvent souscrire à un abonnement."}, code=status.HTTP_403_FORBIDDEN)
-
-        # Récupère la company liée au user
-        try:
-            company = company_user.company
-        except AttributeError:
-            raise APIException(detail={"error": "Seules les entreprises peuvent souscrire à un abonnement."}, code=status.HTTP_403_FORBIDDEN)   
+        company = company_for_user(self.request.user, COMPANY_ADMIN_ROLES)
 
         # Vérifie si la company a déjà un abonnement actif
         if CompanySubscription.objects.filter(company=company, end_date__gte=timezone.now()).exists():
@@ -1478,16 +1508,11 @@ class CompanySubscriptionViewSet(viewsets.ModelViewSet):
 class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = Payment.objects.all()
     serializer_class = PaymentSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsCompanyAdmin]
 
     def get_queryset(self):
-        user = self.request.user
-        if user.role != 'company':
-            return Payment.objects.none()
-        company_user = CompanyUser.objects.filter(user=user, is_active=True).first()
-        if not company_user:
-            return Payment.objects.none()
-        return Payment.objects.filter(company=company_user.company)
+        company = company_for_user(self.request.user, COMPANY_ADMIN_ROLES)
+        return Payment.objects.filter(company=company) if company else Payment.objects.none()
 
     @staticmethod
     def _paypal_access_token():
@@ -1561,7 +1586,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='confirm')
     def confirm(self, request):
-        company = company_for_user(request.user)
+        company = company_for_user(request.user, COMPANY_ADMIN_ROLES)
         if not company:
             raise PermissionDenied("Compte entreprise requis.")
         try:
@@ -1625,18 +1650,7 @@ class PaymentViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='by-company')
     def by_company(self, request):
-        user = self.request.user
-        print("DEBUG - User role:", user.role)
-        if user.role != 'company':
-            return Response({"error": "Ahh Accès non autorisé."}, status=status.HTTP_403_FORBIDDEN)
-        
-        company_user = CompanyUser.objects.filter(user=user, is_active=True).first()
-        if not company_user:
-            return Response({"error": "Aucune entreprise associée à ce compte."}, status=status.HTTP_403_FORBIDDEN)
-        # if company_user.company.id != company_id:
-        #     return Response({"error": "Accès non autorisé."}, status=status.HTTP_403_FORBIDDEN)
-        payments = self.get_queryset().filter(company=company_user.company)
-        serializer = self.get_serializer(payments, many=True)
+        serializer = self.get_serializer(self.get_queryset(), many=True)
         return Response(serializer.data)
 
 
