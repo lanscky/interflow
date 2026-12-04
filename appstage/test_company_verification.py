@@ -1,9 +1,10 @@
 from django.core import mail
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from .models import Company, CompanyUser, CompanyVerification, User
+from .models import Company, CompanyUser, CompanyVerification, OffreStage, Student, User
 
 URL = "/api/company-verification/"
 PDF = b"%PDF-1.4 rccm"
@@ -51,6 +52,18 @@ class CompanyVerificationTests(APITestCase):
         self.assertEqual(self.decide("approved").status_code, 302)
         self.assertEqual(mail.outbox[-1].to, [self.admin.email])
         self.assertTrue(self.badge())
+
+    def test_mobile_offer_list_shows_the_badge(self):
+        Student.objects.create(user=self.student)
+        today = timezone.localdate()
+        OffreStage.objects.create(company=self.company, title="Stage", description="x", start_date=today, end_date=today)
+        self.submit()
+        for decision, expected in ((None, False), ("approved", True)):
+            if decision:
+                self.decide(decision)
+            self.client.force_authenticate(self.student)
+            (offer,) = self.client.get("/api/offres-stage/offresactives/").data
+            self.assertIs(offer["entreprise_verifiee"], expected)
 
     def test_company_cannot_verify_itself(self):
         self.client.force_authenticate(self.admin)

@@ -347,10 +347,19 @@ class OffreStageSerializer(serializers.ModelSerializer):
     days_remaining = serializers.SerializerMethodField()
     nom_entreprise = serializers.CharField(source='company.name', read_only=True)
     logo_entreprise = serializers.ImageField(source='company.logo', read_only=True)
+    entreprise_verifiee = serializers.SerializerMethodField()
+
     class Meta:
         model = OffreStage
         fields = "__all__"
         read_only_fields = ['company']
+
+    def get_entreprise_verifiee(self, obj):
+        # Une liste d’offres répète les mêmes entreprises : une seule requête par entreprise.
+        known = self.context.setdefault('verified_companies', {})
+        if obj.company_id not in known:
+            known[obj.company_id] = obj.company.is_verified
+        return known[obj.company_id]
 
     def get_plan_entreprise(self, obj):
         sub = getattr(obj.company, "companysubscription", None)
